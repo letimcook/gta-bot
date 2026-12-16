@@ -1,0 +1,70 @@
+name: Limpar fila antiga do Buffer
+# 16 Dez 2026: repositório PÚBLICO; código no privado letimcook/gta-agendador. Saída encriptada.
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirmar:
+        description: "Apagar mesmo (sem isto, só lista o que apagaria)"
+        type: boolean
+        default: false
+      orfas:
+        description: "Só as agendadas que já não estão na fila"
+        type: boolean
+        default: false
+      libertar:
+        description: "REDE:N - apaga as N agendadas mais distantes dessa rede (voltam a ser agendadas depois)"
+        type: string
+        default: ""
+      so_erros:
+        description: "Só as publicações com erro"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  limpar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      CONFIRMAR: ${{ inputs.confirmar }}
+      SO_ERROS: ${{ inputs.so_erros }}
+      ORFAS: ${{ inputs.orfas }}
+      LIBERTAR: ${{ inputs.libertar }}
+      BUFFER_API_KEY: ${{ secrets.BUFFER_API_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: letimcook/gta-agendador
+          ref: main
+          token: ${{ secrets.ESTADO_TOKEN }}
+      - name: Listar / apagar publicações antigas
+        run: |
+          set +e
+          (
+            set -e
+            opcoes=""
+            if [ "$SO_ERROS" = "true" ]; then opcoes="--so-erros"; fi
+            if [ "$ORFAS" = "true" ]; then opcoes="$opcoes --orfas"; fi
+            if [ -n "$LIBERTAR" ]; then opcoes="$opcoes --libertar $LIBERTAR"; fi
+            if [ "$CONFIRMAR" = "true" ]; then opcoes="$opcoes --confirmar"; fi
+            python3 automacao/limpar.py $opcoes
+          ) >> "$RUNNER_TEMP/registo.txt" 2>&1
+          rc=$?
+          echo "Terminou com o código $rc (registo encriptado no artefacto «registo»)."
+          exit $rc
+      - name: Encriptar o registo
+        if: always()
+        env:
+          CHAVE: ${{ secrets.REGISTO_CHAVE }}
+        run: |
+          touch "$RUNNER_TEMP/registo.txt"
+          openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:CHAVE -in "$RUNNER_TEMP/registo.txt" -out "$RUNNER_TEMP/registo.enc"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: registo
+          path: ${{ runner.temp }}/registo.enc
+          retention-days: 7

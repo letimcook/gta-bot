@@ -1,0 +1,141 @@
+name: Agendar clips GTA
+# 16 Dez 2026: repositório PÚBLICO (minutos do Actions sem limite). Código, fila e issues continuam no
+# repositório privado letimcook/gta-agendador. A saída dos comandos vai encriptada no artefacto «registo».
+# Fechar o registo «PARADO» no repositório privado retoma o agendamento na volta seguinte.
+
+on:
+  schedule:
+    - cron: "23 1,5,9,13,17,21 * * *"
+  workflow_dispatch:
+    inputs:
+      simular:
+        description: "Só simular, sem criar publicações"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: agendar-gta
+  cancel-in-progress: false
+
+jobs:
+  agendar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      SIMULAR: ${{ github.event_name == 'workflow_dispatch' && inputs.simular }}
+      GH_TOKEN: ${{ secrets.ESTADO_TOKEN }}
+      ESTADO: letimcook/gta-agendador
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: letimcook/gta-agendador
+          ref: main
+          token: ${{ secrets.ESTADO_TOKEN }}
+      - name: Ver se está à espera de confirmação
+        id: pausa
+        run: echo "abertos=$(gh issue list --repo "$ESTADO" --label pausado --state open --json number --jq length)" >> "$GITHUB_OUTPUT"
+      - name: Agendar no Buffer
+        id: agendar
+        if: steps.pausa.outputs.abertos == '0' || env.SIMULAR == 'true'
+        env:
+          BUFFER_API_KEY: ${{ secrets.BUFFER_API_KEY }}
+        run: |
+          set +e
+          (
+            set -e
+            if [ "$SIMULAR" = "true" ]; then
+              python3 automacao/agendar.py
+            else
+              python3 automacao/agendar.py --executar --relatorio relatorio.md
+            fi
+          ) >> "$RUNNER_TEMP/registo.txt" 2>&1
+          rc=$?
+          echo "Terminou com o código $rc (registo encriptado no artefacto «registo»)."
+          exit $rc
+      - name: Guardar as datas reagendadas
+        if: always() && env.SIMULAR != 'true' && steps.agendar.outputs.movidas != '' && steps.agendar.outputs.movidas != '0'
+        run: |
+          set +e
+          (
+            set -e
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add automacao/fila.json
+            git commit -m "Reagenda Shorts cuja hora passou sem lugar no Buffer"
+            git push
+          ) >> "$RUNNER_TEMP/registo.txt" 2>&1
+          rc=$?
+          echo "Terminou com o código $rc (registo encriptado no artefacto «registo»)."
+          exit $rc
+      - name: Avisar por e-mail
+        if: always() && env.SIMULAR != 'true' && steps.agendar.conclusion != 'skipped'
+        env:
+          RESULTADO: ${{ steps.agendar.outcome }}
+          CRIADAS: ${{ steps.agendar.outputs.criadas }}
+          MOVIDAS: ${{ steps.agendar.outputs.movidas }}
+        run: |
+          touch relatorio.md
+          execucao="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          dia=$(TZ=Africa/Maputo date +%F)
+          if [ "$RESULTADO" = "success" ]; then
+            if [ "${CRIADAS:-0}" -gt 0 ] || [ "${MOVIDAS:-0}" -gt 0 ]; then
+              titulo="Agendado: ${CRIADAS:-0} publicação(ões), $dia"
+              [ "${MOVIDAS:-0}" -gt 0 ] && titulo="$titulo; reagendado(s): $MOVIDAS"
+              { echo "@letimcook"; echo; cat relatorio.md; echo; echo "Execução: $execucao"; } > corpo.md
+              registo=$(gh issue create --repo "$ESTADO" --title "$titulo" --label agendado --body-file corpo.md)
+              gh issue close "$registo" > /dev/null
+            fi
+          else
+            {
+              echo "@letimcook"; echo
+              echo "**O agendamento parou e está à espera da sua confirmação.** Enquanto este registo estiver aberto, nada é agendado."
+              echo "Depois de resolvido o problema, feche este registo: a volta seguinte retoma."; echo
+              cat relatorio.md; echo
+              echo "Execução: $execucao"
+            } > corpo.md
+            gh issue create --repo "$ESTADO" --title "PARADO: agendamento falhou, $dia" --label pausado --assignee letimcook --body-file corpo.md > /dev/null
+          fi
+      - name: Avisar se os vídeos estão a acabar
+        if: always() && env.SIMULAR != 'true' && steps.agendar.outputs.aviso_ultimo_dia != ''
+        env:
+          ULTIMO_DIA: ${{ steps.agendar.outputs.aviso_ultimo_dia }}
+          DIAS: ${{ steps.agendar.outputs.dias_restantes }}
+        run: |
+          titulo="Vídeos a acabar: último dia $ULTIMO_DIA"
+          avisos=$(gh issue list --repo "$ESTADO" --label fila-a-acabar --state all --limit 200 --json title --jq "[.[] | select(.title == \"$titulo\")] | length")
+          if [ "$avisos" = "0" ]; then
+            {
+              echo "@letimcook"; echo
+              echo "**Faltam $DIAS dia(s) de vídeos.** O último dia com publicação é $ULTIMO_DIA."
+              echo "Para não haver dias vazios, aprove o próximo lote e envie os vídeos para o GitHub."
+            } > aviso.md
+            registo=$(gh issue create --repo "$ESTADO" --title "$titulo" --label fila-a-acabar --body-file aviso.md)
+            gh issue close "$registo" > /dev/null
+          fi
+      - name: Encriptar o registo
+        if: always()
+        env:
+          CHAVE: ${{ secrets.REGISTO_CHAVE }}
+        run: |
+          touch "$RUNNER_TEMP/registo.txt"
+          openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:CHAVE -in "$RUNNER_TEMP/registo.txt" -out "$RUNNER_TEMP/registo.enc"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: registo
+          path: ${{ runner.temp }}/registo.enc
+          retention-days: 7
+      - name: Manter os horários ligados (o GitHub desliga-os após 60 dias sem commits)
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ultimo=$(gh api "repos/$GITHUB_REPOSITORY/commits?per_page=1" -q '.[0].commit.committer.date')
+          if [ $(( $(date +%s) - $(date -d "$ultimo" +%s) )) -gt 3456000 ]; then
+            sha=$(gh api "repos/$GITHUB_REPOSITORY/contents/VIVO.md" -q .sha)
+            gh api -X PUT "repos/$GITHUB_REPOSITORY/contents/VIVO.md" -f message="Mantém os horários ligados" \
+              -f content="$(date -u +%F | base64)" -f sha="$sha" > /dev/null
+          fi

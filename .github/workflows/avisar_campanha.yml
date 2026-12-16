@@ -1,0 +1,79 @@
+name: Avisar submissao de campanha
+# 16 Dez 2026: repositório PÚBLICO; fila e issues no privado letimcook/gta-agendador. Saída encriptada.
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+    inputs:
+      executar:
+        description: "Criar mesmo os avisos (sem isto, só simula)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: avisar-campanha-gta
+  cancel-in-progress: false
+
+jobs:
+  avisar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      EXECUTAR: ${{ github.event_name == 'schedule' && 'true' || inputs.executar }}
+      BUFFER_API_KEY: ${{ secrets.BUFFER_API_KEY }}
+      GH_TOKEN: ${{ secrets.ESTADO_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: letimcook/gta-agendador
+          ref: main
+          token: ${{ secrets.ESTADO_TOKEN }}
+      - name: Verificar publicações e avisar
+        run: |
+          set +e
+          (
+            set -e
+            export GITHUB_REPOSITORY=letimcook/gta-agendador   # as issues ficam no privado
+            if [ "$EXECUTAR" = "true" ]; then
+              python3 automacao/avisar_campanha.py --executar
+            else
+              python3 automacao/avisar_campanha.py
+            fi
+          ) >> "$RUNNER_TEMP/registo.txt" 2>&1
+          rc=$?
+          echo "Terminou com o código $rc (registo encriptado no artefacto «registo»)."
+          exit $rc
+      - name: Guardar avisados
+        if: always() && env.EXECUTAR == 'true'
+        run: |
+          set +e
+          (
+            set -e
+            if ! git diff --quiet -- automacao/fila.json; then
+              git config user.name "github-actions[bot]"
+              git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+              git add automacao/fila.json
+              git commit -m "Marca episodios avisados para submissao de campanha"
+              git push
+            fi
+          ) >> "$RUNNER_TEMP/registo.txt" 2>&1
+          rc=$?
+          echo "Terminou com o código $rc (registo encriptado no artefacto «registo»)."
+          exit $rc
+      - name: Encriptar o registo
+        if: always()
+        env:
+          CHAVE: ${{ secrets.REGISTO_CHAVE }}
+        run: |
+          touch "$RUNNER_TEMP/registo.txt"
+          openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:CHAVE -in "$RUNNER_TEMP/registo.txt" -out "$RUNNER_TEMP/registo.enc"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: registo
+          path: ${{ runner.temp }}/registo.enc
+          retention-days: 7
