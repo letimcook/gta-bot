@@ -74,6 +74,8 @@ jobs:
         if: always() && env.SIMULAR != 'true' && steps.agendar.conclusion != 'skipped'
         env:
           RESULTADO: ${{ steps.agendar.outcome }}
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT: ${{ secrets.TELEGRAM_CHAT }}
           CRIADAS: ${{ steps.agendar.outputs.criadas }}
           MOVIDAS: ${{ steps.agendar.outputs.movidas }}
         run: |
@@ -96,7 +98,15 @@ jobs:
               cat relatorio.md; echo
               echo "Execução: $execucao"
             } > corpo.md
-            gh issue create --repo "$ESTADO" --title "PARADO: agendamento falhou, $dia" --label pausado --assignee letimcook --body-file corpo.md > /dev/null
+            url=$(gh issue create --repo "$ESTADO" --title "PARADO: agendamento falhou, $dia" --label pausado --assignee letimcook --body-file corpo.md)
+            # 18 Dez: aviso no Telegram (bot do ClipFactory), com botão para retomar; antes só ia o e-mail do GitHub
+            if [ -n "$TELEGRAM_TOKEN" ] && [ -n "$TELEGRAM_CHAT" ]; then
+              motivo=$(head -c 1500 relatorio.md)
+              texto=$(printf '⛔ Agendador GTA / ClipFactory PARADO (%s).\nNada vai para o Buffer (YouTube e TikTok) até retomar.\n\n%s\n\nResolva o motivo e toque em «Retomar».' "$dia" "$motivo")
+              teclado='{"inline_keyboard":[[{"text":"▶️ Retomar agendamento","callback_data":"gta:retomar"}],[{"text":"📄 Ver o registo","url":"'"$url"'"}]]}'
+              curl -s -o /dev/null --max-time 30 "https://api.telegram.org/bot$TELEGRAM_TOKEN/sendMessage" \
+                --data-urlencode "chat_id=$TELEGRAM_CHAT" --data-urlencode "text=$texto" --data-urlencode "reply_markup=$teclado" || true
+            fi
           fi
       - name: Avisar se os vídeos estão a acabar
         if: always() && env.SIMULAR != 'true' && steps.agendar.outputs.aviso_ultimo_dia != ''
